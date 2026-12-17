@@ -1,9 +1,6 @@
 import dotenv from 'dotenv';
-import path from 'node:path';
 
 dotenv.config({ quiet: true });
-
-const serverRoot = path.join(__dirname, '..');
 
 const isProduction = process.env.NODE_ENV === 'production';
 
@@ -19,7 +16,6 @@ export const config = {
   isProduction,
   port: Number(process.env.PORT) || 3000,
   clientUrl: process.env.CLIENT_URL || 'http://localhost:4200',
-  databaseFile: path.resolve(serverRoot, process.env.DATABASE_FILE || 'data/pollpulse.db'),
-  migrationsPath: path.join(serverRoot, 'migrations'),
+  mongoUri: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/pollpulse',
   jwtSecret: readJwtSecret(),
 };

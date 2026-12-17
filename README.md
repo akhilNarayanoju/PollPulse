@@ -3,11 +3,11 @@
 Live polls with real-time results, chat and Q&A.
 
 - `client/`: Angular
-- `server/`: Express, TypeScript and SQLite
+- `server/`: Express, TypeScript and MongoDB
 
 ## Run locally
 
-Requires Node.js 24.
+Requires Node.js 24 and MongoDB running on `localhost:27017`.
 
 ```
 npm run install:all
@@ -22,6 +22,6 @@ The server works without any configuration. To change the defaults, copy
 
 ## Database
 
-The SQLite file is created at `server/data/pollpulse.db` on first start. Files in
-`server/migrations/` are applied in order each time the server starts. To change the
-tables, add a new numbered file such as `002-comments.sql`.
+The server connects to `mongodb://127.0.0.1:27017/pollpulse` unless `MONGODB_URI` is set in
+`server/.env`. MongoDB creates the database on first use, and the server creates the
+indexes each time it starts (see `server/src/db.ts`).

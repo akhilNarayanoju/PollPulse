@@ -3,7 +3,7 @@ import { Server } from 'socket.io';
 import { z } from 'zod';
 import { findUserByToken, type User } from './auth';
 import { config } from './config';
-import type { Db } from './db';
+import { countVotes, type Db } from './db';
 import { addComment, type Comment, type Question } from './discussion';
 import { toPublicError } from './errors';
 import { createRateLimiter } from './rate-limit';
@@ -72,13 +72,11 @@ export function createLive(db: Db) {
   }
 
   async function sendResults(pollId: string) {
-    const options = await db.all<Results['options']>(
-      `SELECT id, (SELECT COUNT(*) FROM votes WHERE votes.option_id = options.id) AS votes
-       FROM options WHERE poll_id = ?`,
-      pollId,
-    );
-    if (!options.length) return; // The poll was deleted.
+    const poll = await db.polls.findOne({ _id: pollId });
+    if (!poll) return; // The poll was deleted.
 
+    const votes = await countVotes(db, pollId);
+    const options = poll.options.map(({ id }) => ({ id, votes: votes.get(id) ?? 0 }));
     const voteCount = options.reduce((total, option) => total + option.votes, 0);
     io.to(resultsRoom(pollId)).emit('results.updated', { voteCount, options });
   }
@@ -101,17 +99,13 @@ export function createLive(db: Db) {
     const now = new Date().toISOString();
     checkedUntil = now;
 
-    const polls = await db.all<{ id: string; closed: number }[]>(
-      `SELECT id, (ends_at IS NOT NULL AND ends_at <= ?) AS closed FROM polls
-       WHERE (starts_at > ? AND starts_at <= ?) OR (ends_at > ? AND ends_at <= ?)`,
-      now,
-      since,
-      now,
-      since,
-      now,
-    );
+    const justPassed = { $gt: since, $lte: now };
+    const polls = await db.polls
+      .find({ $or: [{ startsAt: justPassed }, { endsAt: justPassed }] })
+      .toArray();
     for (const poll of polls) {
-      io.to(pollRoom(poll.id)).emit(poll.closed ? 'poll.closed' : 'poll.opened');
+      const closed = poll.endsAt !== null && poll.endsAt <= now;
+      io.to(pollRoom(poll._id)).emit(closed ? 'poll.closed' : 'poll.opened');
     }
   }
 

@@ -19,7 +19,7 @@ export function createApp(db: Db, live: Live) {
   app.use(cookieParser());
 
   app.get('/health', async (_req, res) => {
-    await db.get('SELECT 1');
+    await db.ping();
     res.json({ status: 'ok' });
   });
 

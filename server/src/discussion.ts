@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireUser, type User } from './auth';
-import { transaction, type Db } from './db';
+import { nextId, oneAtATime, type CommentDoc, type Db, type QuestionDoc } from './db';
 import { HttpError } from './errors';
 import type { Live } from './live';
 import { createRateLimiter } from './rate-limit';
@@ -31,33 +31,43 @@ const messageText = z
 const questionInput = z.object({ text: messageText });
 const upvoteInput = z.object({ upvoted: z.boolean() });
 
-async function requirePoll(db: Db, pollId: string) {
-  if (!(await db.get('SELECT id FROM polls WHERE id = ?', pollId))) {
-    throw new HttpError(404, 'Poll not found');
-  }
+function toComment(doc: CommentDoc): Comment {
+  return {
+    id: doc._id,
+    userId: doc.userId,
+    name: doc.name,
+    text: doc.text,
+    createdAt: doc.createdAt,
+  };
 }
 
 async function addMessage(
   db: Db,
-  table: 'comments' | 'questions',
+  kind: 'comments' | 'questions',
   pollId: string,
   user: User,
   input: unknown,
 ): Promise<Comment> {
   const text = messageText.parse(input);
-  const createdAt = new Date().toISOString();
-  const id = await transaction(db, async () => {
-    await requirePoll(db, pollId);
-    const { lastID } = await db.run(
-      `INSERT INTO ${table} (poll_id, user_id, text, created_at) VALUES (?, ?, ?, ?)`,
+
+  return oneAtATime(async () => {
+    if (!(await db.polls.findOne({ _id: pollId }))) throw new HttpError(404, 'Poll not found');
+
+    const doc: CommentDoc = {
+      _id: await nextId(db, kind),
       pollId,
-      user.id,
+      userId: user.id,
+      name: user.name,
       text,
-      createdAt,
-    );
-    return lastID!;
+      createdAt: new Date().toISOString(),
+    };
+    if (kind === 'comments') {
+      await db.comments.insertOne(doc);
+    } else {
+      await db.questions.insertOne({ ...doc, upvoterIds: [] });
+    }
+    return toComment(doc);
   });
-  return { id, userId: user.id, name: user.name, text, createdAt };
 }
 
 /** Saves a chat message. Called by the socket server, which then sends it to everyone. */
@@ -73,30 +83,31 @@ export function discussionRouter(db: Db, live: Live) {
 
   router.get('/:id/comments', async (req, res) => {
     await requireUser(db, req);
-    const comments = await db.all<Comment[]>(
-      `SELECT comments.id, user_id AS userId, name, text, comments.created_at AS createdAt
-       FROM comments JOIN users ON users.id = user_id
-       WHERE poll_id = ? ORDER BY comments.id DESC LIMIT ?`,
-      String(req.params.id),
-      COMMENT_HISTORY,
-    );
-    res.json(comments.reverse());
+    const comments = await db.comments
+      .find({ pollId: String(req.params.id) })
+      .sort({ _id: -1 })
+      .limit(COMMENT_HISTORY)
+      .toArray();
+    res.json(comments.reverse().map(toComment));
   });
 
   router.get('/:id/questions', async (req, res) => {
     const user = await requireUser(db, req);
-    const questions = await db.all<(Question & { upvoted: number })[]>(
-      `SELECT questions.id, user_id AS userId, name, text, questions.created_at AS createdAt,
-              (SELECT COUNT(*) FROM question_upvotes WHERE question_id = questions.id) AS upvotes,
-              EXISTS (SELECT 1 FROM question_upvotes
-                      WHERE question_id = questions.id AND user_id = ?) AS upvoted
-       FROM questions JOIN users ON users.id = user_id
-       WHERE poll_id = ? ORDER BY upvotes DESC, questions.id LIMIT ?`,
-      user.id,
-      String(req.params.id),
-      MAX_QUESTIONS,
+    const questions = await db.questions
+      .aggregate<QuestionDoc & { upvotes: number }>([
+        { $match: { pollId: String(req.params.id) } },
+        { $addFields: { upvotes: { $size: '$upvoterIds' } } },
+        { $sort: { upvotes: -1, _id: 1 } },
+        { $limit: MAX_QUESTIONS },
+      ])
+      .toArray();
+    res.json(
+      questions.map((question) => ({
+        ...toComment(question),
+        upvotes: question.upvotes,
+        upvoted: question.upvoterIds.includes(user.id),
+      })),
     );
-    res.json(questions.map((question) => ({ ...question, upvoted: question.upvoted === 1 })));
   });
 
   router.post('/:id/questions', async (req, res) => {
@@ -121,27 +132,13 @@ export function discussionRouter(db: Db, live: Live) {
 
     const pollId = String(req.params.id);
     const questionId = Number(req.params.questionId);
-    const upvotes = await transaction(db, async () => {
-      const question = await db.get(
-        'SELECT id FROM questions WHERE id = ? AND poll_id = ?',
-        questionId,
-        pollId,
-      );
-      if (!question) throw new HttpError(404, 'Question not found');
-
-      await db.run(
-        upvoted
-          ? 'INSERT OR IGNORE INTO question_upvotes (question_id, user_id) VALUES (?, ?)'
-          : 'DELETE FROM question_upvotes WHERE question_id = ? AND user_id = ?',
-        questionId,
-        user.id,
-      );
-      const row = await db.get<{ total: number }>(
-        'SELECT COUNT(*) AS total FROM question_upvotes WHERE question_id = ?',
-        questionId,
-      );
-      return row?.total ?? 0;
-    });
+    const question = await db.questions.findOneAndUpdate(
+      { _id: questionId, pollId },
+      upvoted ? { $addToSet: { upvoterIds: user.id } } : { $pull: { upvoterIds: user.id } },
+      { returnDocument: 'after' },
+    );
+    if (!question) throw new HttpError(404, 'Question not found');
+    const upvotes = question.upvoterIds.length;
 
     live.questionUpvoted(pollId, { id: questionId, upvotes });
     res.json({ id: questionId, upvotes, upvoted });

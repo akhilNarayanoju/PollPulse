@@ -3,7 +3,7 @@ import { Router, type Request } from 'express';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { config } from './config';
-import { transaction, type Db } from './db';
+import { ignoreCase, isDuplicate, nextId, type Db, type UserDoc } from './db';
 import { HttpError } from './errors';
 
 export interface User {
@@ -29,6 +29,10 @@ const loginInput = z.object({
   password: z.string('Enter your password').min(1, 'Enter your password'),
 });
 
+function toUser(doc: UserDoc): User {
+  return { id: doc._id, name: doc.name, email: doc.email };
+}
+
 function createSession(user: User) {
   const token = jwt.sign({}, config.jwtSecret, { subject: String(user.id), expiresIn: '7d' });
   return { token, user };
@@ -50,7 +54,8 @@ export async function findUserByToken(db: Db, token: unknown): Promise<User | un
   } catch {
     return undefined;
   }
-  return db.get<User>('SELECT id, name, email FROM users WHERE id = ?', userId);
+  const doc = await db.users.findOne({ _id: Number(userId) });
+  return doc ? toUser(doc) : undefined;
 }
 
 export async function requireUser(db: Db, req: Request): Promise<User> {
@@ -66,33 +71,33 @@ export function authRouter(db: Db) {
     const input = registerInput.parse(req.body);
     const passwordHash = await bcrypt.hash(input.password, 10);
 
-    const user = await transaction(db, async () => {
-      if (await db.get('SELECT id FROM users WHERE email = ?', input.email)) {
+    const doc: UserDoc = {
+      _id: await nextId(db, 'users'),
+      name: input.name,
+      email: input.email,
+      passwordHash,
+      createdAt: new Date().toISOString(),
+    };
+    try {
+      await db.users.insertOne(doc);
+    } catch (error) {
+      if (isDuplicate(error)) {
         throw new HttpError(409, 'An account with this email already exists');
       }
-      const { lastID } = await db.run(
-        'INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)',
-        input.name,
-        input.email,
-        passwordHash,
-      );
-      return { id: lastID!, name: input.name, email: input.email };
-    });
+      throw error;
+    }
 
-    res.status(201).json(createSession(user));
+    res.status(201).json(createSession(toUser(doc)));
   });
 
   router.post('/login', async (req, res) => {
     const input = loginInput.parse(req.body);
-    const row = await db.get<User & { password_hash: string }>(
-      'SELECT id, name, email, password_hash FROM users WHERE email = ?',
-      input.email,
-    );
+    const doc = await db.users.findOne({ email: input.email }, { collation: ignoreCase });
 
-    if (!row || !(await bcrypt.compare(input.password, row.password_hash))) {
+    if (!doc || !(await bcrypt.compare(input.password, doc.passwordHash))) {
       throw new HttpError(401, 'Incorrect email or password');
     }
-    res.json(createSession({ id: row.id, name: row.name, email: row.email }));
+    res.json(createSession(toUser(doc)));
   });
 
   return router;
