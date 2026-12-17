@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+*.log
+
+# SQLite database files
+server/data/
+
+# Salesforce CLI metadata (unrelated to this project)
+.sf/

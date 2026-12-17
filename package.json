@@ -1,0 +1,14 @@
+{
+  "name": "pollpulse",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Live polls with real-time results, chat and Q&A",
+  "scripts": {
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "dev": "concurrently -k -n server,client -c blue,magenta \"npm --prefix server run dev\" \"npm --prefix client start\"",
+    "build": "npm --prefix server run build && npm --prefix client run build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.0.0"
+  }
+}
